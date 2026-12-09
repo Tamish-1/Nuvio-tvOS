@@ -33,6 +33,24 @@ workflows:
           fi
           tuist version
 
+      - name: Apply and verify Nuvio fixes
+        script: |
+          set -euo pipefail
+          PATCH="$CM_BUILD_DIR/Nuvio-tvOS-fixes.patch"
+          test -f "$PATCH" || { echo "Missing Nuvio-tvOS-fixes.patch at repository root"; exit 1; }
+          if git apply --reverse --check "$PATCH" >/dev/null 2>&1; then
+            echo "Patch is already applied in the checked-out source."
+          elif git apply --check "$PATCH"; then
+            git apply "$PATCH"
+            echo "Patch applied during this build."
+          else
+            echo "Patch does not match this checkout. Check the release tag and build log."
+            exit 1
+          fi
+          grep -q 'eng.volume = 1.0' tvos/Sources/NvPlayer.swift
+          grep -q 'pessoaBioFoco' legacy/src/detail.c
+          grep -q 'studioViewDefault' legacy/src/vertudo.c
+
       - name: Build unsigned Apple TV IPA
         script: |
           set -euo pipefail

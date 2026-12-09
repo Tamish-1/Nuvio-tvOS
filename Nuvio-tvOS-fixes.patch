@@ -1,0 +1,246 @@
+--- a/tvos/Sources/NvPlayer.swift
++++ b/tvos/Sources/NvPlayer.swift
+@@ -133,6 +133,16 @@
+                 self.cueIndex.update(cues, start: { $0.startTime }, end: { $0.endTime })
+             }
+         }
++        // SDL is initialized for video only in this app. Explicitly select the
++        // tvOS playback route before binding the native Aether audio renderer.
++        do {
++            let audioSession = AVAudioSession.sharedInstance()
++            try audioSession.setCategory(.playback, mode: .moviePlayback, options: [])
++            try audioSession.setActive(true)
++        } catch {
++            NSLog("[tvos] player: could not activate playback audio session: %@", "\(error)")
++        }
++
+         install()
+         eng.bind(view: view)
+         eng.videoGravity = .resizeAspect
+@@ -171,6 +181,20 @@
+             do {
+                 try await eng.load(url: u, startPosition: start, options: opts)
+                 guard let self, self.active, self.session == mySession, !Task.isCancelled else { return }
++                // The engine may configure the audio route while loading. Reassert
++                // playback mode after load, before play(), and never inherit a
++                // zero volume from a previous player/session.
++                do {
++                    let audioSession = AVAudioSession.sharedInstance()
++                    try audioSession.setCategory(.playback, mode: .moviePlayback, options: [])
++                    try audioSession.setActive(true)
++                } catch {
++                    NSLog("[tvos] player: playback audio session activation failed: %@", "\(error)")
++                }
++                eng.volume = 1.0
++                NSLog("[tvos] player: loaded %d audio track(s), volume=1.0, route=%@",
++                      eng.audioTracks.count,
++                      AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ","))
+                 if startMs > 0 { nv_tvos_retomada(generation, 1) }
+                 if self.wantPaused { eng.pause() } else { eng.play() }
+             } catch {
+--- a/legacy/src/pessoa.h
++++ b/legacy/src/pessoa.h
+@@ -7,7 +7,7 @@
+ #ifndef NV_PESSOA_H
+ #define NV_PESSOA_H
+ 
+-#define PES_MAX 24
++#define PES_MAX 80
+ 
+ // Pede a ficha de `tmdbId`. Nao bloqueia. Reuses a completed matching id.
+ // Com `tmdbId` 0, chame pessoa_contexto_titulo antes: resolve pelo TMDB
+@@ -27,6 +27,7 @@
+ 
+ // Filmografia, ja ordenada por popularidade (a mesma ordem do web).
+ int  pessoa_n_creditos(void);
++int  pessoa_n_filmes(void);
+ const char *pessoa_credito_titulo(int i);
+ const char *pessoa_credito_papel(int i);
+ const char *pessoa_credito_ano(int i);
+--- a/legacy/src/pessoa.c
++++ b/legacy/src/pessoa.c
+@@ -24,9 +24,9 @@
+   double pop;
+ } Credito;
+ static Credito cred[PES_MAX];
+-static int nCred;
++static int nCred, nFilmes;
+ 
+-static char nome[80], foto[200], bio[1400], area[24];
++static char nome[80], foto[200], bio[5000], area[24];
+ static long idPedido;
+ static unsigned geracao;
+ typedef struct {
+@@ -232,6 +232,17 @@
+         ach[j] = tmp;
+       } }
+ 
++    // Keep film and television credits in distinct contiguous sections while
++    // preserving popularity order within each section.
++    { Credito ordenados[PES_MAX]; int nf = 0, nt = 0, q;
++      for (q = 0; q < k; q++) if (!strcmp(ach[q].tipo, "movie")) ordenados[nf++] = ach[q];
++      for (q = 0; q < k; q++) if (!strcmp(ach[q].tipo, "tv")) ordenados[nf + nt++] = ach[q];
++      for (q = 0; q < nf + nt; q++) ach[q] = ordenados[q];
++      k = nf + nt;
++      pthread_mutex_lock(&trava);
++      if (pedido->geracao == geracao) nFilmes = nf;
++      pthread_mutex_unlock(&trava);
++    }
+     pthread_mutex_lock(&trava);
+     if (pedido->geracao == geracao && n[0]) {
+       idPedido = id;
+@@ -284,7 +295,7 @@
+   if (tmdbId > 0 && idPedido == tmdbId && pronta) { pthread_mutex_unlock(&trava); return; }
+   geracao++;
+   idPedido = tmdbId;
+-  nCred = 0; pronta = 0; falhou = 0; bio[0] = 0; area[0] = 0;
++  nCred = 0; nFilmes = 0; pronta = 0; falhou = 0; bio[0] = 0; area[0] = 0;
+   // O nome e a foto que o elenco ja tinha entram na hora, para a tela abrir
+   // com conteudo em vez de vazia enquanto a rede responde.
+   snprintf(nomeSemente, sizeof nomeSemente, "%s", nomeConhecido ? nomeConhecido : "");
+@@ -315,6 +326,7 @@
+ const char *pessoa_area(void){ return area; }
+ 
+ int pessoa_n_creditos(void)  { return nCred; }
++int pessoa_n_filmes(void) { return nFilmes; }
+ const char *pessoa_credito_titulo(int i) {
+   return (i >= 0 && i < nCred) ? cred[i].t : "";
+ }
+--- a/legacy/src/detail.c
++++ b/legacy/src/detail.c
+@@ -256,6 +256,8 @@
+ // Primeira LINHA visivel da filmografia. A grade tem 6 por linha e cabem duas
+ // linhas na tela; sem isto o resto dos creditos era cortado sem aviso.
+ static int  pessoaLinha;
++static int  pessoaBioFoco;
++static int  pessoaBioScroll;
+ static int  pedAbrir = -1;
+ // DE ONDE SE VEIO, quando um titulo e aberto de dentro de outro (Recomendacoes,
+ // filmografia, colecao). Sem isto o Voltar fechava a pagina e caia na Home em
+@@ -1707,6 +1709,8 @@
+   pessoaAberta = 1;
+   pessoaFoco = 0;
+   pessoaLinha = 0;
++  pessoaBioFoco = 0;
++  pessoaBioScroll = 0;
+ #ifdef NV_TOUCH_UI
+   toquerol_limpar(&toquePessoa); toquePessoaOffset = 0;
+ #endif
+@@ -2903,12 +2907,23 @@
+   if (colListaAberta) { eventoListaColecao(e); return; }
+   if (pessoaAberta) {
+     if (e->type != SDL_KEYDOWN) return;
++    if (pessoaBioFoco) {
++      switch (e->key.keysym.sym) {
++        case SDLK_UP: if (pessoaBioScroll > 0) pessoaBioScroll--; return;
++        case SDLK_DOWN: if (pessoaBioScroll < 48) pessoaBioScroll++; return;
++        case SDLK_RIGHT: pessoaBioFoco = 0; return;
++        case SDLK_LEFT: pediuMenu = 1; return;
++        case SDLK_ESCAPE: case SDLK_BACKSPACE: case SDLK_DELETE: case SDLK_AC_BACK:
++          pessoaAberta = 0; return;
++        default: return;
++      }
++    }
+     { int n = pessoa_n_creditos();
+       switch (e->key.keysym.sym) {
+         // Coluna 0 da filmografia: a barra lateral por cima (dono, 03/10);
+         // antes a ESQUERDA voltava para o ultimo da linha de cima.
+         case SDLK_LEFT:
+-          if (pessoaFoco % pessoaColunas() == 0) pediuMenu = 1;
++          if (pessoaFoco % pessoaColunas() == 0) pessoaBioFoco = 1;
+           else pessoaFoco--;
+           return;
+         case SDLK_RIGHT: if (pessoaFoco + 1 < n) pessoaFoco++; return;
+@@ -7598,12 +7613,19 @@
+       txt_desenhar_alpha(la, ANC(NV_DETP_X), y, a * 0.9f);
+       y += la.h + 18.0f;
+     }
+-    if (pessoa_bio()[0])
+-      txt_bloco(TXT_DET_META2, pessoa_bio(), 190, 195, 205, ANC(NV_DETP_X), y,
+-                PES_FOTO_W, 32.0f, a * 0.9f, 6);
++    if (pessoa_bio()[0]) {
++      float bioTop = y, bioH = NV_TELA_H - bioTop - 30.0f;
++      if (pessoaBioFoco) foco_anel((GfxRect){ANC(NV_DETP_X)-8, bioTop-8, PES_FOTO_W+16, bioH+16}, 12, 1.0f, a);
++      gfx_recorte(ANC(NV_DETP_X)-8, bioTop, PES_FOTO_W+16, bioH);
++      txt_bloco(TXT_DET_META2, pessoa_bio(), 190, 195, 205, ANC(NV_DETP_X),
++                bioTop - (float)pessoaBioScroll * 32.0f, PES_FOTO_W, 32.0f, a * 0.9f, 80);
++      gfx_recorte(0, 0, NV_TELA_W, NV_TELA_H);
++    }
+   }
+ 
+   { int n = pessoa_n_creditos(), i;
++    int nf = pessoa_n_filmes(), cols = pessoaColunas();
++    int filmRows = (nf + cols - 1) / cols;
+     float x0 = PES_COL_X;
+     TxtLinha lt = txt_linha(TXT_HEADLINE, "Filmografia", 245, 248, 255, 255);
+     txt_desenhar_alpha(lt, x0, 96.0f, a);
+@@ -7617,10 +7639,19 @@
+       gfx_recorte(x0, topo, NV_TELA_W - x0, area);
+     }
+ #endif
++    { TxtLinha films = txt_linha(TXT_HEADLINE, "Filmes", 245, 248, 255, 255);
++      txt_desenhar_alpha(films, x0, 96.0f + lt.h + 28.0f, a);
++      if (n > nf) {
++        TxtLinha tv = txt_linha(TXT_HEADLINE, "Séries de TV", 245, 248, 255, 255);
++        float ty = 96.0f + lt.h + 28.0f + 36.0f + filmRows * (PES_CARD_H + 92.0f);
++        txt_desenhar_alpha(tv, x0, ty, a);
++      }
++    }
+     for (i = 0; i < n; i++) {
+-      int col = i % pessoaColunas(), lin = i / pessoaColunas();
++      int col = i < nf ? i % cols : (i - nf) % cols;
++      int lin = i < nf ? i / cols : filmRows + 1 + (i - nf) / cols;
+       float x = x0 + col * (PES_CARD_W + PES_CARD_GAP);
+-      float y = 96.0f + lt.h + 28.0f + (lin - pessoaLinha) * (PES_CARD_H + 92.0f);
++      float y = 96.0f + lt.h + 64.0f + (lin - pessoaLinha) * (PES_CARD_H + 92.0f);
+ #ifdef NV_TOUCH_UI
+       if (telefoneui_ativo()) {
+         y = topo + lin * (PES_CARD_H + 92.0f) - toquePessoaOffset;
+--- a/legacy/src/vertudo.c
++++ b/legacy/src/vertudo.c
+@@ -525,10 +525,32 @@
+ }
+ 
+ // AUTOMATICO, pelo conteudo da pasta. Ver o cabecalho de VtLayout.
++static int studioViewDefault(void) {
++  static char chaves[VT_ESC_MAX][160];
++  int valor = VT_LAY_AUTO;
++  int vals[VT_ESC_MAX], n, i;
++  ColFolder key = {0};
++  snprintf(key.groupId, sizeof key.groupId, "__STUDIO_VIEW_DEFAULT__");
++  snprintf(key.id, sizeof key.id, "shared");
++  n = lerEscolhas(chaves, vals);
++  for (i = 0; i < n; i++)
++    if (!strcmp(chaves[i], "__STUDIO_VIEW_DEFAULT__/shared")) { valor = vals[i]; break; }
++  return valor;
++}
++static void studioViewDefaultSet(int v) {
++  ColFolder key = {0};
++  snprintf(key.groupId, sizeof key.groupId, "__STUDIO_VIEW_DEFAULT__");
++  snprintf(key.id, sizeof key.id, "shared");
++  gravarEscolha(&key, v);
++}
+ static int layAuto(void) {
+   if (!collection) return VT_LAY_GRADE;
+   // An explicit collection choice is resolved first. A single-catalog
+   // See all must stay on its own list, even if it belongs to a collection.
++  if (grupo("Studios")) {
++    int studio = studioViewDefault();
++    if (studio > VT_LAY_AUTO && studio < VT_LAY_N) return studio;
++  }
+   if (!semVitrineAuto) {
+     int padrao = ajustes_colecao_exibicao();
+     if (padrao > VT_LAY_AUTO && padrao < VT_LAY_N) return padrao;
+@@ -1856,7 +1878,11 @@
+   if (vitTudo && prox == VT_LAY_VITRINE) { vitVoltarTudo(); return; }
+   int antes = lay;
+   exibAberta = 0;
+-  layEscolha = prox; if (!vitTudo && !perftv_enabled) gravarEscolha(collection, prox);
++  layEscolha = prox;
++  if (!vitTudo && !perftv_enabled) {
++    gravarEscolha(collection, prox);
++    if (grupo("Studios")) studioViewDefaultSet(prox);
++  }
+   resolverLayout(); foco = 0; scrollY = velY = 0; armarOnda();
+   if (lay != antes && (lay == VT_LAY_VITRINE || antes == VT_LAY_VITRINE)) {
+     // A Vitrine nao tem aba aberta e as outras exibicoes precisam de uma: a
